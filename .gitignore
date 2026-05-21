@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+.env
+context_assistant.sqlite
+/models/
+desktop_context_assistant/models/
+/third_party/
