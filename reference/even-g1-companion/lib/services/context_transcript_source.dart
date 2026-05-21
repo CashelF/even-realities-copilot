@@ -85,7 +85,7 @@ class GlassesMicTranscriptSource implements TranscriptSource {
   GlassesMicTranscriptSource({
     required this.deviceId,
     ContextAudioUploadService? audioUploadService,
-    this.captureDuration = const Duration(seconds: 15),
+    this.captureDuration = const Duration(seconds: 6),
     this.retryDelay = const Duration(seconds: 3),
     this.pausedDelay = const Duration(milliseconds: 750),
     this.shouldPause,
@@ -97,6 +97,7 @@ class GlassesMicTranscriptSource implements TranscriptSource {
   static const _speechMinFrameRatio = 0.03;
   static const _speechMinFrames = 6;
   static const _phoneMicAudioSource = 'phone_mic_fallback';
+  static const _captureGlassesDebugAudio = false;
 
   String deviceId;
   final ContextAudioUploadService _audioUploadService;
@@ -220,7 +221,7 @@ class GlassesMicTranscriptSource implements TranscriptSource {
       }
 
       var glassesMicStarted = false;
-      if (BleManager.get().isConnected) {
+      if (_captureGlassesDebugAudio && BleManager.get().isConnected) {
         final started = await BleManager.invokeMethod<bool>(
           'startGlassesCapture',
         );
@@ -246,7 +247,6 @@ class GlassesMicTranscriptSource implements TranscriptSource {
       if (!phoneMicStarted && !glassesMicStarted) {
         return null;
       }
-      needsExit = true;
 
       await _sleep(captureDuration);
       if (!_running || captureGeneration != _captureCancelGeneration) {
@@ -280,7 +280,7 @@ class GlassesMicTranscriptSource implements TranscriptSource {
         needsExit = false;
       }
 
-      if (raw?['success'] != true) {
+      if (_captureGlassesDebugAudio && raw?['success'] != true) {
         AppLog.error(
           '${DateTime.now()} glasses mic temp capture failed -> $raw',
           tag: 'ContextScout',

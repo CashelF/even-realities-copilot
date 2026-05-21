@@ -198,3 +198,52 @@ async def test_correction_pushes_without_proper_noun_grounding():
             )
             assert push.status_code == 200
             assert push.json()["push"]["body"] == "BTW, a common year has 365 days."
+
+
+async def test_split_question_waits_for_next_chunk_before_deep_call():
+    deep = ScriptedLLMClient(
+        [
+            '{"should_push": true, "urgency": 3, "category": "direct_question", '
+            '"reason": "complete split question", '
+            '"message": "The capital of Estonia is Tallinn."}'
+        ]
+    )
+    settings = Settings(
+        auth_token="test",
+        deep_evaluation_interval_seconds=0,
+        deep_silence_evaluation_seconds=0,
+        deep_incomplete_grace_seconds=1,
+        deep_incomplete_max_wait_seconds=2,
+    )
+    app = build_app(
+        settings=settings,
+        deep_client=deep,
+        start_background=True,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            first = await client.post(
+                "/api/v1/transcript/chunk",
+                json=_payload("Glasses, what is the capital of", seq=10),
+                headers={"Authorization": "Bearer test"},
+            )
+            assert first.status_code == 200
+            await asyncio.sleep(0.2)
+            assert deep.calls == []
+
+            second = await client.post(
+                "/api/v1/transcript/chunk",
+                json=_payload("Estonia?", seq=11),
+                headers={"Authorization": "Bearer test"},
+            )
+            assert second.status_code == 200
+            for _ in range(20):
+                if deep.calls:
+                    break
+                await asyncio.sleep(0.1)
+            assert len(deep.calls) == 1
+            payload = deep.calls[0]["user_payload"]
+            assert payload["new_transcript_since_last_evaluation"] == (
+                "Glasses, what is the capital of Estonia?"
+            )

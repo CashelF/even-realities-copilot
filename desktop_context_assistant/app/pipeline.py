@@ -46,6 +46,7 @@ class ContextPipeline:
         self.metrics = metrics
         self._pending_chunks: list[TranscriptChunk] = []
         self._pending_event = asyncio.Event()
+        self._first_pending_chunk_at = utc_now()
         self._last_chunk_at = utc_now()
         self._last_evaluation_started_at = utc_now()
         self._last_deep_decision: DeepDecision | None = None
@@ -73,6 +74,8 @@ class ContextPipeline:
     def record_transcript(self, chunk: TranscriptChunk) -> bool:
         if not chunk.is_final:
             return False
+        if not self._pending_chunks:
+            self._first_pending_chunk_at = utc_now()
         self._pending_chunks.append(chunk)
         self._last_chunk_at = utc_now()
         self._pending_event.set()
@@ -89,6 +92,13 @@ class ContextPipeline:
             "deep_evaluation_interval_seconds": self.settings.deep_evaluation_interval_seconds,
             "deep_silence_evaluation_seconds": self.settings.deep_silence_evaluation_seconds,
             "deep_recent_transcript_seconds": self.settings.deep_recent_transcript_seconds,
+            "deep_incomplete_grace_seconds": self.settings.deep_incomplete_grace_seconds,
+            "deep_incomplete_max_wait_seconds": self.settings.deep_incomplete_max_wait_seconds,
+            "pending_text_looks_incomplete": _looks_like_incomplete_utterance(
+                EvaluationBatch(self._pending_chunks).new_transcript_text
+            )
+            if self._pending_chunks
+            else False,
         }
 
     async def _evaluation_worker(self) -> None:
@@ -114,16 +124,35 @@ class ContextPipeline:
             )
             silence_due = seconds_since_last_chunk >= self.settings.deep_silence_evaluation_seconds
             if interval_due or silence_due:
-                return
+                split_wait = self._split_utterance_wait_seconds(now)
+                if split_wait is None:
+                    return
+                await asyncio.sleep(max(0.1, min(0.5, split_wait)))
+                continue
             interval_wait = self.settings.deep_evaluation_interval_seconds - seconds_since_last_eval
             silence_wait = self.settings.deep_silence_evaluation_seconds - seconds_since_last_chunk
             await asyncio.sleep(max(0.1, min(1.0, interval_wait, silence_wait)))
+
+    def _split_utterance_wait_seconds(self, now) -> float | None:
+        if not self._pending_chunks:
+            return None
+        text = EvaluationBatch(self._pending_chunks).new_transcript_text
+        if not _looks_like_incomplete_utterance(text):
+            return None
+        age = (now - self._first_pending_chunk_at).total_seconds()
+        if age >= self.settings.deep_incomplete_max_wait_seconds:
+            return None
+        return min(
+            self.settings.deep_incomplete_grace_seconds,
+            self.settings.deep_incomplete_max_wait_seconds - age,
+        )
 
     def _take_pending_batch(self) -> EvaluationBatch | None:
         if not self._pending_chunks:
             return None
         chunks = self._pending_chunks
         self._pending_chunks = []
+        self._first_pending_chunk_at = utc_now()
         return EvaluationBatch(chunks=chunks)
 
     async def _run_deep(self, batch: EvaluationBatch) -> None:
@@ -213,3 +242,59 @@ def _looks_like_prior_context_request(text: str) -> bool:
             re.I,
         )
     )
+
+
+def _looks_like_incomplete_utterance(text: str) -> bool:
+    normalized = re.sub(r"\s+", " ", text).strip()
+    if not normalized:
+        return False
+    lowered = normalized.lower()
+    if re.search(r"[-–—]\s*$", normalized):
+        return True
+    if re.search(r"\bor\s+\d{1,3}\s*$", lowered):
+        return True
+    words = re.findall(r"[a-z0-9']+", lowered)
+    if not words:
+        return False
+    trailing_words = {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "how",
+        "in",
+        "is",
+        "like",
+        "of",
+        "on",
+        "or",
+        "should",
+        "the",
+        "to",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+    }
+    if words[-1] in trailing_words:
+        return True
+    if len(words) <= 4 and any(word in words for word in {"what", "where", "who", "when", "why", "how"}):
+        return True
+    return False
