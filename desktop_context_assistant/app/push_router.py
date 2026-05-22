@@ -13,6 +13,9 @@ from .metrics import Metrics
 from .models import PushAck, PushMessage, utc_now
 
 
+FACT_RESPONSE_CATEGORIES = {"direct_question", "fact_help", "correction"}
+
+
 class PushRouter:
     def __init__(self, *, settings: Settings, metrics: Metrics) -> None:
         self._settings = settings
@@ -33,11 +36,7 @@ class PushRouter:
 
     @property
     def recent_effective_pushes(self) -> list[PushMessage]:
-        return [
-            push
-            for push in self._recent_pushes
-            if not self._push_was_not_displayed(push)
-        ]
+        return [push for push in self._recent_pushes if not self._push_was_not_displayed(push)]
 
     @property
     def last_push(self) -> PushMessage | None:
@@ -60,7 +59,11 @@ class PushRouter:
         if last is not None:
             elapsed = (now - last.created_at).total_seconds()
             cooldown = self._settings.default_push_cooldown_seconds
-            if push.urgency < 5 and elapsed < cooldown:
+            if (
+                push.urgency < 5
+                and elapsed < cooldown
+                and not _fresh_fact_response(push, last)
+            ):
                 self._metrics.cooldown_suppressions += 1
                 return False, "cooldown"
             if (
@@ -71,9 +74,15 @@ class PushRouter:
                 return False, "repeat_topic"
         window_start = now - timedelta(minutes=10)
         pushes_in_window = [
-            item for item in self._recent_pushes if item.created_at >= window_start and item.urgency < 5
+            item
+            for item in self._recent_pushes
+            if item.created_at >= window_start and item.urgency < 5
         ]
-        if push.urgency < 5 and len(pushes_in_window) >= self._settings.max_pushes_per_10_minutes:
+        if (
+            push.urgency < 5
+            and push.category not in FACT_RESPONSE_CATEGORIES
+            and len(pushes_in_window) >= self._settings.max_pushes_per_10_minutes
+        ):
             return False, "max_pushes_per_window"
         return True, "ok"
 
@@ -165,10 +174,18 @@ class PushRouter:
                 for push in list(self._recent_pushes)[-10:]
             ],
             "pending_queues": {device_id: len(queue) for device_id, queue in self._queues.items()},
-            "last_ack": {key: value.model_dump(mode="json") for key, value in self._last_ack.items()},
+            "last_ack": {
+                key: value.model_dump(mode="json") for key, value in self._last_ack.items()
+            },
         }
 
 
 def _rough_topic(text: str) -> str:
     words = [word.lower() for word in text.split() if len(word) > 3]
     return " ".join(words[:6])
+
+
+def _fresh_fact_response(push: PushMessage, last: PushMessage) -> bool:
+    if push.category not in FACT_RESPONSE_CATEGORIES:
+        return False
+    return _rough_topic(push.body) != _rough_topic(last.body)

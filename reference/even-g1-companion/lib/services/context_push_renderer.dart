@@ -75,6 +75,12 @@ class ContextPushRenderer implements ContextPushRendererPort {
   }
 
   Future<void> _renderNow(ContextPush push) async {
+    final connected = await ContextScoutService.get.ensureGlassesTransport(
+      timeout: const Duration(seconds: 8),
+    );
+    if (!connected) {
+      throw StateError('glasses transport unavailable');
+    }
     await ContextScoutService.get.pauseLiveCaptureForDisplay();
     await close(clearDisplay: false);
     final mode = _effectiveDisplayMode(push);
@@ -116,7 +122,13 @@ class ContextPushRenderer implements ContextPushRendererPort {
 
   Future<void> _renderShort(ContextPush push) async {
     final text = _displayText(push);
-    final displayed = await TextService.get.startSendText(text);
+    var displayed = await TextService.get.startSendText(text);
+    if (!displayed &&
+        await ContextScoutService.get.ensureGlassesTransport(
+          timeout: const Duration(seconds: 6),
+        )) {
+      displayed = await TextService.get.startSendText(text);
+    }
     if (!displayed) {
       throw StateError('short text render failed');
     }

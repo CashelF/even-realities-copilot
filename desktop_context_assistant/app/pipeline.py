@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import deque
 from dataclasses import dataclass
 
 from .config import Settings
@@ -29,6 +30,19 @@ class EvaluationBatch:
         return " ".join(chunk.text for chunk in self.chunks if chunk.is_final).strip()
 
 
+@dataclass(frozen=True)
+class EvaluationRecord:
+    evaluated_at: str
+    device_id: str
+    new_transcript: str
+    recent_transcript: str
+    active_display_state: str
+    decision: dict[str, object] | None
+    outcome: str
+    reason: str
+    push_id: str | None = None
+
+
 class ContextPipeline:
     def __init__(
         self,
@@ -50,6 +64,7 @@ class ContextPipeline:
         self._last_chunk_at = utc_now()
         self._last_evaluation_started_at = utc_now()
         self._last_deep_decision: DeepDecision | None = None
+        self._recent_evaluations: deque[EvaluationRecord] = deque(maxlen=20)
         self._evaluator_task: asyncio.Task[None] | None = None
         self._stopping = False
 
@@ -99,6 +114,20 @@ class ContextPipeline:
             )
             if self._pending_chunks
             else False,
+            "recent_evaluations": [
+                {
+                    "evaluated_at": item.evaluated_at,
+                    "device_id": item.device_id,
+                    "new_transcript": item.new_transcript,
+                    "recent_transcript": item.recent_transcript,
+                    "active_display_state": item.active_display_state,
+                    "decision": item.decision,
+                    "outcome": item.outcome,
+                    "reason": item.reason,
+                    "push_id": item.push_id,
+                }
+                for item in self._recent_evaluations
+            ],
         }
 
     async def _evaluation_worker(self) -> None:
@@ -119,9 +148,7 @@ class ContextPipeline:
             now = utc_now()
             seconds_since_last_eval = (now - self._last_evaluation_started_at).total_seconds()
             seconds_since_last_chunk = (now - self._last_chunk_at).total_seconds()
-            interval_due = (
-                seconds_since_last_eval >= self.settings.deep_evaluation_interval_seconds
-            )
+            interval_due = seconds_since_last_eval >= self.settings.deep_evaluation_interval_seconds
             silence_due = seconds_since_last_chunk >= self.settings.deep_silence_evaluation_seconds
             if interval_due or silence_due:
                 split_wait = self._split_utterance_wait_seconds(now)
@@ -177,18 +204,142 @@ class ContextPipeline:
             ),
             "new_transcript_since_last_evaluation": batch.new_transcript_text,
         }
+        if _looks_like_low_signal_transcript(batch.new_transcript_text):
+            self._record_evaluation(batch, payload, None, "no_push", "low_signal_prefilter")
+            return
         decision = await self.deep_service.evaluate(payload)
         if decision is None:
+            self._record_evaluation(batch, payload, None, "no_decision", "model_invalid_or_failed")
             return
         self._last_deep_decision = decision
-        ok, _ = validate_deep_decision(decision, self.settings)
+        ok, reason = validate_deep_decision(decision, self.settings)
         if not ok:
+            self._record_evaluation(batch, payload, decision, "no_push", reason)
             return
         if not self._message_is_grounded(decision, payload):
             self.metrics.pushes_suppressed += 1
+            self._record_evaluation(batch, payload, decision, "suppressed", "ungrounded")
             return
         push = push_from_deep(decision, self.settings)
-        await self.push_router.enqueue(batch.device_id, push)
+        enqueued, reason = await self.push_router.enqueue(batch.device_id, push)
+        self._record_evaluation(
+            batch,
+            payload,
+            decision,
+            "push_sent" if enqueued else "suppressed",
+            reason,
+            push.push_id if enqueued else None,
+        )
+
+    async def apply_external_decision(
+        self,
+        *,
+        device_id: str,
+        active_display_state: str,
+        new_input: str,
+        decision: DeepDecision | None,
+    ) -> bool:
+        payload = {
+            "recent_transcript": self.transcript_buffer.recent_text(
+                seconds=self.settings.deep_recent_transcript_seconds
+            ),
+            "new_transcript_since_last_evaluation": new_input,
+        }
+        if decision is None:
+            self._record_evaluation_fields(
+                device_id=device_id,
+                active_display_state=active_display_state,
+                new_transcript=new_input,
+                recent_transcript=str(payload["recent_transcript"]),
+                decision=None,
+                outcome="no_decision",
+                reason="model_invalid_or_failed",
+            )
+            return False
+        self._last_deep_decision = decision
+        ok, reason = validate_deep_decision(decision, self.settings)
+        if not ok:
+            self._record_evaluation_fields(
+                device_id=device_id,
+                active_display_state=active_display_state,
+                new_transcript=new_input,
+                recent_transcript=str(payload["recent_transcript"]),
+                decision=decision,
+                outcome="no_push",
+                reason=reason,
+            )
+            return False
+        if not self._message_is_grounded(decision, payload):
+            self.metrics.pushes_suppressed += 1
+            self._record_evaluation_fields(
+                device_id=device_id,
+                active_display_state=active_display_state,
+                new_transcript=new_input,
+                recent_transcript=str(payload["recent_transcript"]),
+                decision=decision,
+                outcome="suppressed",
+                reason="ungrounded",
+            )
+            return False
+        push = push_from_deep(decision, self.settings)
+        enqueued, reason = await self.push_router.enqueue(device_id, push)
+        self._record_evaluation_fields(
+            device_id=device_id,
+            active_display_state=active_display_state,
+            new_transcript=new_input,
+            recent_transcript=str(payload["recent_transcript"]),
+            decision=decision,
+            outcome="push_sent" if enqueued else "suppressed",
+            reason=reason,
+            push_id=push.push_id if enqueued else None,
+        )
+        return enqueued
+
+    def _record_evaluation(
+        self,
+        batch: EvaluationBatch,
+        payload: dict[str, object],
+        decision: DeepDecision | None,
+        outcome: str,
+        reason: str,
+        push_id: str | None = None,
+    ) -> None:
+        self._record_evaluation_fields(
+            device_id=batch.device_id,
+            active_display_state=batch.active_display_state,
+            new_transcript=batch.new_transcript_text,
+            recent_transcript=str(payload.get("recent_transcript") or ""),
+            decision=decision,
+            outcome=outcome,
+            reason=reason,
+            push_id=push_id,
+        )
+
+    def _record_evaluation_fields(
+        self,
+        *,
+        device_id: str,
+        active_display_state: str,
+        new_transcript: str,
+        recent_transcript: str,
+        decision: DeepDecision | None,
+        outcome: str,
+        reason: str,
+        push_id: str | None = None,
+    ) -> None:
+        self._recent_evaluations.append(
+            EvaluationRecord(
+                evaluated_at=utc_now().isoformat(),
+                device_id=device_id,
+                new_transcript=new_transcript,
+                recent_transcript=recent_transcript,
+                active_display_state=active_display_state,
+                decision=decision.model_dump(mode="json") if decision else None,
+                outcome=outcome,
+                reason=reason,
+                push_id=push_id,
+            )
+        )
 
     def _message_is_grounded(self, decision: DeepDecision, payload: dict[str, object]) -> bool:
         if not decision.message:
@@ -244,6 +395,65 @@ def _looks_like_prior_context_request(text: str) -> bool:
     )
 
 
+def _looks_like_low_signal_transcript(text: str) -> bool:
+    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    if not normalized:
+        return True
+    if not re.search(r"[a-z0-9]", normalized):
+        return True
+    if re.search(
+        r"\?|"
+        r"\b(glasses|what|who|where|when|why|how|which|capital|correct|actually|"
+        r"days?|years?|equals?|command|error|remember|mean|means)\b|"
+        r"\d",
+        normalized,
+    ):
+        return False
+
+    compact = re.sub(r"[^a-z0-9']+", " ", normalized).strip()
+    if compact in {
+        "you",
+        "thank you",
+        "thanks",
+        "thanks for watching",
+        "bye",
+        "goodbye",
+    }:
+        return True
+
+    words = re.findall(r"[a-z0-9']+", normalized)
+    if not words:
+        return True
+    filler_words = {
+        "ah",
+        "aha",
+        "alright",
+        "anyway",
+        "cool",
+        "er",
+        "huh",
+        "hm",
+        "hmm",
+        "like",
+        "mhm",
+        "mm",
+        "mmm",
+        "no",
+        "okay",
+        "ok",
+        "right",
+        "sure",
+        "uh",
+        "um",
+        "yeah",
+        "yep",
+        "yes",
+    }
+    if len(words) <= 4 and all(word in filler_words for word in words):
+        return True
+    return False
+
+
 def _looks_like_incomplete_utterance(text: str) -> bool:
     normalized = re.sub(r"\s+", " ", text).strip()
     if not normalized:
@@ -295,6 +505,8 @@ def _looks_like_incomplete_utterance(text: str) -> bool:
     }
     if words[-1] in trailing_words:
         return True
-    if len(words) <= 4 and any(word in words for word in {"what", "where", "who", "when", "why", "how"}):
+    if len(words) <= 4 and any(
+        word in words for word in {"what", "where", "who", "when", "why", "how"}
+    ):
         return True
     return False

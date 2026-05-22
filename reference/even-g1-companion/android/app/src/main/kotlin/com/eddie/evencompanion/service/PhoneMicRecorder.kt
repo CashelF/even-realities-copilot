@@ -26,6 +26,12 @@ object PhoneMicRecorder {
     private const val CHANNEL_COUNT = 1
     private const val BITS_PER_SAMPLE = 16
     private const val BYTES_PER_SAMPLE_FRAME = CHANNEL_COUNT * BITS_PER_SAMPLE / 8
+    private const val DEFAULT_MIN_DURATION_MS = 900L
+    private const val DEFAULT_MAX_DURATION_MS = 10_000L
+    private const val DEFAULT_NO_SPEECH_TIMEOUT_MS = 2_500L
+    private const val DEFAULT_SILENCE_AFTER_SPEECH_MS = 700L
+    private const val DEFAULT_SPEECH_THRESHOLD_DBFS = -45.0
+    private const val DEFAULT_MIN_SPEECH_FRAMES = 4
 
     private lateinit var appContext: Context
     private var audioRecord: AudioRecord? = null
@@ -34,6 +40,15 @@ object PhoneMicRecorder {
     private var recordingThread: Thread? = null
     private var recordingStartedAtMs: Long = 0L
     private var pcmBytesWritten: Long = 0L
+    private var endpointConfig = EndpointConfig()
+    private var totalFramesAnalyzed = 0
+    private var speechFramesAnalyzed = 0
+    private var hasDetectedSpeech = false
+    private var endpointReached = false
+    private var endpointReason = "recording"
+    private var lastSpeechAtMs = 0L
+    private var peakDbfs = -120.0
+    private var lastRmsDbfs = -120.0
 
     @Volatile
     var isRecording: Boolean = false
@@ -44,7 +59,7 @@ object PhoneMicRecorder {
     }
 
     @Synchronized
-    fun start(): Map<String, Any> {
+    fun start(options: Map<*, *>? = null): Map<String, Any> {
         if (::appContext.isInitialized.not()) {
             return mapOf("success" to false, "error" to "appContext not initialized")
         }
@@ -66,6 +81,8 @@ object PhoneMicRecorder {
             return mapOf("success" to false, "error" to "invalid AudioRecord min buffer")
         }
         val bufferSize = minBuffer.coerceAtLeast(SAMPLE_RATE * BYTES_PER_SAMPLE_FRAME / 2)
+        val readBufferSize = (SAMPLE_RATE * BYTES_PER_SAMPLE_FRAME / 20)
+            .coerceAtLeast(BYTES_PER_SAMPLE_FRAME)
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.MIC,
             SAMPLE_RATE,
@@ -78,6 +95,7 @@ object PhoneMicRecorder {
             return mapOf("success" to false, "error" to "AudioRecord did not initialize")
         }
         val preferredMicResult = preferBuiltInMic(recorder)
+        endpointConfig = EndpointConfig.from(options)
 
         val captureDir = File(appContext.cacheDir, "phone-mic-temp").apply { mkdirs() }
         val pcmFile = File(captureDir, "phone_mic_tmp.pcm")
@@ -87,6 +105,14 @@ object PhoneMicRecorder {
         pcmStream = stream
         recordingStartedAtMs = System.currentTimeMillis()
         pcmBytesWritten = 0L
+        totalFramesAnalyzed = 0
+        speechFramesAnalyzed = 0
+        hasDetectedSpeech = false
+        endpointReached = false
+        endpointReason = "recording"
+        lastSpeechAtMs = 0L
+        peakDbfs = -120.0
+        lastRmsDbfs = -120.0
         isRecording = true
 
         try {
@@ -99,13 +125,20 @@ object PhoneMicRecorder {
 
         recordingThread = thread(name = "ContextPhoneMicRecorder") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            val buffer = ByteArray(bufferSize)
+            val buffer = ByteArray(readBufferSize)
             while (isRecording) {
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) {
+                    if (!isRecording) {
+                        break
+                    }
                     synchronized(this) {
+                        if (!isRecording) {
+                            return@thread
+                        }
                         pcmStream?.write(buffer, 0, read)
                         pcmBytesWritten += read.toLong()
+                        updateEndpointStateLocked(buffer, read)
                     }
                 }
             }
@@ -148,13 +181,22 @@ object PhoneMicRecorder {
             }
             pcmFile.delete()
             pcmTempFile = null
-            android.util.Log.i("ContextScout", "Phone mic recorder stopped pcmBytes=$pcmBytesWritten")
+            android.util.Log.i(
+                "ContextScout",
+                "Phone mic recorder stopped pcmBytes=$pcmBytesWritten endpoint=$endpointReason speech=$hasDetectedSpeech frames=$speechFramesAnalyzed/$totalFramesAnalyzed",
+            )
             mapOf(
                 "success" to true,
                 "localPath" to wavFile.absolutePath,
                 "fileName" to fileName,
                 "pcmBytes" to pcmBytesWritten,
                 "durationMs" to durationMs,
+                "endpointReason" to endpointReason,
+                "hasSpeech" to hasDetectedSpeech,
+                "speechFrames" to speechFramesAnalyzed,
+                "totalFrames" to totalFramesAnalyzed,
+                "lastRmsDbfs" to lastRmsDbfs,
+                "peakDbfs" to peakDbfs,
             )
         } catch (e: Exception) {
             wavFile.delete()
@@ -176,6 +218,27 @@ object PhoneMicRecorder {
         android.util.Log.i("ContextScout", "Phone mic recorder cancelled")
     }
 
+    @Synchronized
+    fun state(): Map<String, Any> {
+        val elapsedMs = if (recordingStartedAtMs > 0L) {
+            System.currentTimeMillis() - recordingStartedAtMs
+        } else {
+            0L
+        }
+        return mapOf(
+            "isRecording" to isRecording,
+            "elapsedMs" to elapsedMs,
+            "pcmBytes" to pcmBytesWritten,
+            "endpointReached" to endpointReached,
+            "endpointReason" to endpointReason,
+            "hasSpeech" to hasDetectedSpeech,
+            "speechFrames" to speechFramesAnalyzed,
+            "totalFrames" to totalFramesAnalyzed,
+            "lastRmsDbfs" to lastRmsDbfs,
+            "peakDbfs" to peakDbfs,
+        )
+    }
+
     private fun cleanupAfterStop(deleteTemp: Boolean) {
         try {
             pcmStream?.flush()
@@ -191,6 +254,85 @@ object PhoneMicRecorder {
         pcmTempFile = null
         recordingStartedAtMs = 0L
         pcmBytesWritten = 0L
+        endpointConfig = EndpointConfig()
+        totalFramesAnalyzed = 0
+        speechFramesAnalyzed = 0
+        hasDetectedSpeech = false
+        endpointReached = false
+        endpointReason = "idle"
+        lastSpeechAtMs = 0L
+        peakDbfs = -120.0
+        lastRmsDbfs = -120.0
+    }
+
+    private fun updateEndpointStateLocked(buffer: ByteArray, read: Int) {
+        val now = System.currentTimeMillis()
+        val elapsedMs = now - recordingStartedAtMs
+        val rms = rmsDbfs(buffer, read)
+        lastRmsDbfs = rms
+        peakDbfs = maxOf(peakDbfs, peakDbfs(buffer, read))
+        totalFramesAnalyzed += 1
+        if (rms >= endpointConfig.speechThresholdDbfs) {
+            speechFramesAnalyzed += 1
+            lastSpeechAtMs = now
+            if (speechFramesAnalyzed >= endpointConfig.minSpeechFrames) {
+                hasDetectedSpeech = true
+            }
+        }
+
+        if (endpointReached || !endpointConfig.enabled) {
+            return
+        }
+        if (elapsedMs >= endpointConfig.maxDurationMs) {
+            endpointReached = true
+            endpointReason = "max_duration"
+            return
+        }
+        if (!hasDetectedSpeech && elapsedMs >= endpointConfig.noSpeechTimeoutMs) {
+            endpointReached = true
+            endpointReason = "no_speech"
+            return
+        }
+        if (hasDetectedSpeech &&
+            elapsedMs >= endpointConfig.minDurationMs &&
+            now - lastSpeechAtMs >= endpointConfig.silenceAfterSpeechMs
+        ) {
+            endpointReached = true
+            endpointReason = "speech_ended"
+        }
+    }
+
+    private fun rmsDbfs(buffer: ByteArray, read: Int): Double {
+        var sumSquares = 0.0
+        var samples = 0
+        var index = 0
+        while (index + 1 < read) {
+            val sample = ((buffer[index + 1].toInt() shl 8) or
+                (buffer[index].toInt() and 0xff)).toShort().toInt()
+            val normalized = sample / 32768.0
+            sumSquares += normalized * normalized
+            samples += 1
+            index += 2
+        }
+        if (samples == 0 || sumSquares <= 0.0) {
+            return -120.0
+        }
+        return 20.0 * kotlin.math.log10(kotlin.math.sqrt(sumSquares / samples).coerceAtLeast(1e-6))
+    }
+
+    private fun peakDbfs(buffer: ByteArray, read: Int): Double {
+        var peak = 0
+        var index = 0
+        while (index + 1 < read) {
+            val sample = ((buffer[index + 1].toInt() shl 8) or
+                (buffer[index].toInt() and 0xff)).toShort().toInt()
+            peak = maxOf(peak, kotlin.math.abs(sample))
+            index += 2
+        }
+        if (peak <= 0) {
+            return -120.0
+        }
+        return 20.0 * kotlin.math.log10((peak / 32768.0).coerceAtLeast(1e-6))
     }
 
     private fun writeWaveFile(pcmFile: File, output: OutputStream) {
@@ -244,6 +386,39 @@ object PhoneMicRecorder {
             recorder.preferredDevice?.id == builtInMic.id
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private data class EndpointConfig(
+        val enabled: Boolean = true,
+        val minDurationMs: Long = DEFAULT_MIN_DURATION_MS,
+        val maxDurationMs: Long = DEFAULT_MAX_DURATION_MS,
+        val noSpeechTimeoutMs: Long = DEFAULT_NO_SPEECH_TIMEOUT_MS,
+        val silenceAfterSpeechMs: Long = DEFAULT_SILENCE_AFTER_SPEECH_MS,
+        val speechThresholdDbfs: Double = DEFAULT_SPEECH_THRESHOLD_DBFS,
+        val minSpeechFrames: Int = DEFAULT_MIN_SPEECH_FRAMES,
+    ) {
+        companion object {
+            fun from(options: Map<*, *>?): EndpointConfig {
+                if (options == null) {
+                    return EndpointConfig()
+                }
+                return EndpointConfig(
+                    enabled = options["endpointing"] as? Boolean ?: true,
+                    minDurationMs = (options["minDurationMs"] as? Number)?.toLong()
+                        ?: DEFAULT_MIN_DURATION_MS,
+                    maxDurationMs = (options["maxDurationMs"] as? Number)?.toLong()
+                        ?: DEFAULT_MAX_DURATION_MS,
+                    noSpeechTimeoutMs = (options["noSpeechTimeoutMs"] as? Number)?.toLong()
+                        ?: DEFAULT_NO_SPEECH_TIMEOUT_MS,
+                    silenceAfterSpeechMs = (options["silenceAfterSpeechMs"] as? Number)?.toLong()
+                        ?: DEFAULT_SILENCE_AFTER_SPEECH_MS,
+                    speechThresholdDbfs = (options["speechThresholdDbfs"] as? Number)?.toDouble()
+                        ?: DEFAULT_SPEECH_THRESHOLD_DBFS,
+                    minSpeechFrames = (options["minSpeechFrames"] as? Number)?.toInt()
+                        ?: DEFAULT_MIN_SPEECH_FRAMES,
+                )
+            }
         }
     }
 }

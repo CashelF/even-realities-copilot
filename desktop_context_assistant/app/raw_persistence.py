@@ -65,4 +65,3 @@ class RawTranscriptPersistence:
             return
         with self._connect() as owned_conn:
             owned_conn.execute("DELETE FROM raw_transcript_chunks WHERE ended_at < ?", (cutoff,))
-

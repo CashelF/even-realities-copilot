@@ -72,12 +72,10 @@ class ContextScoutService {
         'startCompanionService',
         {'modeLabel': 'Context'},
       );
+      unawaited(ensureGlassesTransport(timeout: const Duration(seconds: 12)));
       _manualSource.deviceId = AppSettingsStore.get.contextDeviceId;
       _glassesSource.deviceId = AppSettingsStore.get.contextDeviceId;
-      final source = AppSettingsStore.get.contextDebugTranscriptInput
-          ? _manualSource
-          : _glassesSource;
-      await _uploader.start(source);
+      await _uploader.start(_glassesSource);
       await _receiver.start();
       _running = true;
       AppLog.info(
@@ -135,6 +133,100 @@ class ContextScoutService {
       AppLog.error('${DateTime.now()} Context Scout health failed -> $e',
           tag: 'ContextScout');
       return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> fetchDeepModelConfig() async {
+    final settings = AppSettingsStore.get;
+    try {
+      final response = await _dio.get<Map<String, dynamic>>(
+        '${_trimSlash(settings.contextBackendUrl)}/api/v1/config/deep-model',
+        options: Options(
+          headers: {'Authorization': 'Bearer ${settings.contextAuthToken}'},
+          receiveTimeout: const Duration(seconds: 8),
+        ),
+      );
+      return response.data;
+    } catch (e) {
+      AppLog.error(
+        '${DateTime.now()} Context Scout deep model config fetch failed -> $e',
+        tag: 'ContextScout',
+      );
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> setDeepModelProvider(String provider) async {
+    final settings = AppSettingsStore.get;
+    try {
+      final response = await _dio.post<Map<String, dynamic>>(
+        '${_trimSlash(settings.contextBackendUrl)}/api/v1/config/deep-model',
+        data: {'provider': provider},
+        options: Options(
+          headers: {'Authorization': 'Bearer ${settings.contextAuthToken}'},
+          receiveTimeout: const Duration(seconds: 8),
+          sendTimeout: const Duration(seconds: 8),
+        ),
+      );
+      return response.data;
+    } catch (e) {
+      AppLog.error(
+        '${DateTime.now()} Context Scout deep model provider update failed -> $e',
+        tag: 'ContextScout',
+      );
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> fetchSttConfig() async {
+    final settings = AppSettingsStore.get;
+    try {
+      final response = await _dio.get<Map<String, dynamic>>(
+        '${_trimSlash(settings.contextBackendUrl)}/api/v1/config/stt',
+        options: Options(
+          headers: {'Authorization': 'Bearer ${settings.contextAuthToken}'},
+          receiveTimeout: const Duration(seconds: 8),
+        ),
+      );
+      return response.data;
+    } catch (e) {
+      AppLog.error(
+        '${DateTime.now()} Context Scout STT config fetch failed -> $e',
+        tag: 'ContextScout',
+      );
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> setSttConfig({
+    required String provider,
+    required String model,
+    required String device,
+    required String computeType,
+  }) async {
+    final settings = AppSettingsStore.get;
+    try {
+      final response = await _dio.post<Map<String, dynamic>>(
+        '${_trimSlash(settings.contextBackendUrl)}/api/v1/config/stt',
+        data: {
+          'provider': provider,
+          'model': model,
+          'device': device,
+          'compute_type': computeType,
+        },
+        options: Options(
+          headers: {'Authorization': 'Bearer ${settings.contextAuthToken}'},
+          receiveTimeout: const Duration(seconds: 8),
+          sendTimeout: const Duration(seconds: 8),
+        ),
+      );
+      return response.data;
+    } catch (e) {
+      AppLog.error(
+        '${DateTime.now()} Context Scout STT config update failed -> $e',
+        tag: 'ContextScout',
+      );
+      return null;
     }
   }
 
@@ -197,6 +289,42 @@ class ContextScoutService {
   Future<void> closeVisibleDisplay() => _renderer.close();
 
   Future<void> pauseLiveCaptureForDisplay() => _glassesSource.pauseForDisplay();
+
+  Future<bool> ensureGlassesTransport({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (_hasUsableGlassesTransport()) {
+      return true;
+    }
+    AppLog.info(
+      '${DateTime.now()} Context Scout requesting glasses reconnect',
+      tag: 'ContextScout',
+    );
+    await BleManager.get().forceReconnect();
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (_hasUsableGlassesTransport()) {
+        AppLog.info(
+          '${DateTime.now()} Context Scout glasses transport available',
+          tag: 'ContextScout',
+        );
+        return true;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    AppLog.error(
+      '${DateTime.now()} Context Scout glasses transport unavailable',
+      tag: 'ContextScout',
+    );
+    return false;
+  }
+
+  bool _hasUsableGlassesTransport() {
+    final ble = BleManager.get();
+    return ble.isConnected ||
+        ble.legState('L').isAvailable ||
+        ble.legState('R').isAvailable;
+  }
 
   Map<String, Object?> _displayMetadata() {
     return {

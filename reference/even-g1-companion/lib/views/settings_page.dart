@@ -24,7 +24,6 @@ class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _contextAuthTokenController;
   late final TextEditingController _contextDeviceIdController;
   late final TextEditingController _contextMinimumUrgencyController;
-  late final TextEditingController _contextDebugTranscriptController;
 
   bool _initialized = false;
   bool _saving = false;
@@ -32,6 +31,27 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _obscureApiKey = true;
   bool _obscureContextToken = true;
   String _contextStatus = '';
+  String _contextDeepModelProvider = 'local';
+  String _contextSttProvider = 'local';
+  String _contextSttModel = 'small.en';
+  String _contextSttDevice = 'cpu';
+  String _contextSttComputeType = 'int8';
+
+  static const _knownLocalSttModels = <String>[
+    'small.en',
+    'medium.en',
+    'large-v3-turbo',
+  ];
+  static const _knownRealtimeModels = <String>[
+    'gpt-realtime-2',
+    'gpt-realtime',
+    'gpt-realtime-mini',
+  ];
+  static const _knownSttComputeTypes = <String>[
+    'int8',
+    'int8_float32',
+    'float32',
+  ];
 
   @override
   void initState() {
@@ -44,9 +64,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _contextAuthTokenController = TextEditingController();
     _contextDeviceIdController = TextEditingController();
     _contextMinimumUrgencyController = TextEditingController();
-    _contextDebugTranscriptController = TextEditingController(
-      text: 'Glasses, what is the capital of Croatia?',
-    );
     AppSettingsStore.get.addListener(_handleStoreChanged);
     NotificationSettingsStore.get.addListener(_handleStoreChanged);
     CompanionController.get.addListener(_handleStoreChanged);
@@ -62,6 +79,14 @@ class _SettingsPageState extends State<SettingsPage> {
       return;
     }
     _applyStoreValues();
+    final deepModelConfig =
+        await ContextScoutService.get.fetchDeepModelConfig();
+    final sttConfig = await ContextScoutService.get.fetchSttConfig();
+    if (!mounted) {
+      return;
+    }
+    _applyDeepModelConfig(deepModelConfig);
+    _applySttConfig(sttConfig);
     setState(() {
       _initialized = true;
     });
@@ -85,6 +110,76 @@ class _SettingsPageState extends State<SettingsPage> {
     _contextDeviceIdController.text = settings.contextDeviceId;
     _contextMinimumUrgencyController.text =
         settings.contextMinimumUrgency.toString();
+  }
+
+  void _applyDeepModelConfig(
+    Map<String, dynamic>? config, {
+    bool updateStatus = false,
+  }) {
+    if (config == null) {
+      if (updateStatus) {
+        _contextStatus = 'Could not reach backend model settings';
+      }
+      return;
+    }
+    final provider = config['provider'];
+    _contextDeepModelProvider = provider == 'deepseek' ? 'deepseek' : 'local';
+    if (updateStatus) {
+      final model = config['active_model'] ?? 'unknown model';
+      final deepseekConfigured = config['deepseek_configured'] == true;
+      if (_contextDeepModelProvider == 'deepseek' && !deepseekConfigured) {
+        _contextStatus = 'DeepSeek selected, but backend key is missing';
+      } else {
+        _contextStatus = 'Deep model: $model';
+      }
+    }
+  }
+
+  void _applySttConfig(
+    Map<String, dynamic>? config, {
+    bool updateStatus = false,
+  }) {
+    if (config == null) {
+      if (updateStatus) {
+        _contextStatus = 'Could not reach backend STT settings';
+      }
+      return;
+    }
+    final provider = config['provider'];
+    if (provider == 'local') {
+      _contextSttProvider = 'local';
+      final model = config['model'];
+      final device = config['device'];
+      final computeType = config['compute_type'];
+      if (model is String && model.isNotEmpty) {
+        _contextSttModel =
+            _knownLocalSttModels.contains(model) ? model : 'large-v3-turbo';
+      }
+      if (device == 'cuda' || device == 'cpu') {
+        _contextSttDevice = device as String;
+      }
+      if (computeType is String && computeType.isNotEmpty) {
+        _contextSttComputeType =
+            _knownSttComputeTypes.contains(computeType) ? computeType : 'int8';
+      }
+    } else if (provider == 'openai_realtime') {
+      _contextSttProvider = 'openai_realtime';
+      final model = config['model'];
+      if (model is String && model.isNotEmpty) {
+        _contextSttModel =
+            _knownRealtimeModels.contains(model) ? model : 'gpt-realtime-2';
+      } else {
+        _contextSttModel = 'gpt-realtime-2';
+      }
+    }
+    if (updateStatus) {
+      final suffix = _contextSttProvider == 'local'
+          ? ' on ${_contextSttDevice.toUpperCase()}'
+          : '';
+      _contextStatus = _contextSttProvider == 'openai_realtime'
+          ? 'Audio mode: $_contextSttModel'
+          : 'STT: $_contextSttModel$suffix';
+    }
   }
 
   Future<void> _save() async {
@@ -260,7 +355,6 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _saveContextSettings({
     bool? enabledOverride,
-    bool? debugTranscriptInputOverride,
   }) async {
     FocusScope.of(context).unfocus();
     setState(() {
@@ -283,8 +377,7 @@ class _SettingsPageState extends State<SettingsPage> {
         minimumUrgency: urgency,
         muteNavigationActive: store.contextMuteNavigationActive,
         muteCallHudActive: store.contextMuteCallHudActive,
-        debugTranscriptInput:
-            debugTranscriptInputOverride ?? store.contextDebugTranscriptInput,
+        debugTranscriptInput: false,
       );
       if (enabled) {
         await ContextScoutService.get.stop();
@@ -320,30 +413,7 @@ class _SettingsPageState extends State<SettingsPage> {
           store.contextMinimumUrgency,
       muteNavigationActive: store.contextMuteNavigationActive,
       muteCallHudActive: store.contextMuteCallHudActive,
-      debugTranscriptInput: store.contextDebugTranscriptInput,
-    );
-  }
-
-  Future<void> _useWslContextDefaults() async {
-    _contextBackendUrlController.text =
-        AppSettingsStore.defaultContextBackendUrl;
-    _contextAuthTokenController.text = AppSettingsStore.defaultContextAuthToken;
-    _contextDeviceIdController.text = 'phone-g1-main';
-    _contextMinimumUrgencyController.text = '3';
-    await _saveContextSettings(
-      enabledOverride: true,
-      debugTranscriptInputOverride: false,
-    );
-  }
-
-  Future<void> _useUsbContextDefaults() async {
-    _contextBackendUrlController.text = AppSettingsStore.usbContextBackendUrl;
-    _contextAuthTokenController.text = AppSettingsStore.defaultContextAuthToken;
-    _contextDeviceIdController.text = 'phone-g1-main';
-    _contextMinimumUrgencyController.text = '3';
-    await _saveContextSettings(
-      enabledOverride: true,
-      debugTranscriptInputOverride: false,
+      debugTranscriptInput: false,
     );
   }
 
@@ -354,7 +424,6 @@ class _SettingsPageState extends State<SettingsPage> {
     ContextPushDisplayMode? pushDisplayMode,
     bool? muteNavigationActive,
     bool? muteCallHudActive,
-    bool? debugTranscriptInput,
   }) async {
     final store = AppSettingsStore.get;
     await store.saveContextScoutSettings(
@@ -371,8 +440,7 @@ class _SettingsPageState extends State<SettingsPage> {
       muteNavigationActive:
           muteNavigationActive ?? store.contextMuteNavigationActive,
       muteCallHudActive: muteCallHudActive ?? store.contextMuteCallHudActive,
-      debugTranscriptInput:
-          debugTranscriptInput ?? store.contextDebugTranscriptInput,
+      debugTranscriptInput: false,
     );
     if (store.contextEnabled) {
       await ContextScoutService.get.stop();
@@ -382,9 +450,73 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _setDeepModelProvider(String provider) async {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _savingContext = true;
+      _contextStatus = '';
+    });
+    await _persistContextFormForAction();
+    final config = await ContextScoutService.get.setDeepModelProvider(provider);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _applyDeepModelConfig(config, updateStatus: true);
+      _savingContext = false;
+    });
+  }
+
+  Future<void> _setSttConfig({
+    String? provider,
+    String? model,
+    String? device,
+    String? computeType,
+  }) async {
+    FocusScope.of(context).unfocus();
+    final nextProvider = provider ?? _contextSttProvider;
+    final providerChanged = provider != null && provider != _contextSttProvider;
+    final nextModel = model ??
+        (providerChanged && nextProvider == 'openai_realtime'
+            ? 'gpt-realtime-2'
+            : providerChanged
+                ? 'large-v3-turbo'
+                : _contextSttModel);
+    final nextDevice = device ?? _contextSttDevice;
+    final nextComputeType = computeType ?? _contextSttComputeType;
+    setState(() {
+      _savingContext = true;
+      _contextStatus = '';
+      _contextSttProvider = nextProvider;
+      _contextSttModel = nextModel;
+      _contextSttDevice = nextDevice;
+      _contextSttComputeType = nextComputeType;
+    });
+    await _persistContextFormForAction();
+    final config = await ContextScoutService.get.setSttConfig(
+      provider: nextProvider,
+      model: nextModel,
+      device: nextDevice,
+      computeType: nextComputeType,
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _applySttConfig(config, updateStatus: true);
+      _savingContext = false;
+    });
+  }
+
   Widget _buildContextScoutSection() {
     final settings = AppSettingsStore.get;
     final theme = Theme.of(context);
+    final realtimeStt = _contextSttProvider == 'openai_realtime';
+    final sttModelItems =
+        realtimeStt ? _knownRealtimeModels : _knownLocalSttModels;
+    final sttModelValue = sttModelItems.contains(_contextSttModel)
+        ? _contextSttModel
+        : sttModelItems.first;
     return _buildSectionCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -511,22 +643,171 @@ class _SettingsPageState extends State<SettingsPage> {
             title: const Text('Mute while call HUD active'),
             contentPadding: EdgeInsets.zero,
           ),
-          SwitchListTile(
-            value: settings.contextDebugTranscriptInput,
-            onChanged: (value) =>
-                _saveContextToggle(debugTranscriptInput: value),
-            title: const Text('Manual debug transcript input'),
-            subtitle:
-                const Text('Off records short chunks from the glasses mic'),
-            contentPadding: EdgeInsets.zero,
+          const SizedBox(height: 12),
+          InputDecorator(
+            decoration: const InputDecoration(
+              labelText: 'Deep model',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: _contextDeepModelProvider,
+                isExpanded: true,
+                onChanged: _savingContext
+                    ? null
+                    : (provider) {
+                        if (provider != null) {
+                          _setDeepModelProvider(provider);
+                        }
+                      },
+                items: const [
+                  DropdownMenuItem(
+                    value: 'local',
+                    child: Text('Local'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'deepseek',
+                    child: Text('DeepSeek V4 Flash'),
+                  ),
+                ],
+              ),
+            ),
           ),
           const SizedBox(height: 12),
-          TextField(
-            controller: _contextDebugTranscriptController,
-            minLines: 1,
-            maxLines: 3,
+          InputDecorator(
             decoration: const InputDecoration(
-              labelText: 'Test transcript',
+              labelText: 'Audio provider',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: _contextSttProvider,
+                isExpanded: true,
+                onChanged: _savingContext
+                    ? null
+                    : (provider) {
+                        if (provider != null) {
+                          _setSttConfig(provider: provider);
+                        }
+                      },
+                items: const [
+                  DropdownMenuItem(
+                    value: 'local',
+                    child: Text('Local Whisper'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'openai_realtime',
+                    child: Text('OpenAI Realtime 2.0'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                flex: 2,
+                child: InputDecorator(
+                  decoration: const InputDecoration(
+                    labelText: 'Audio model',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: sttModelValue,
+                      isExpanded: true,
+                      onChanged: _savingContext
+                          ? null
+                          : (model) {
+                              if (model != null) {
+                                _setSttConfig(model: model);
+                              }
+                            },
+                      items: sttModelItems
+                          .map(
+                            (model) => DropdownMenuItem(
+                              value: model,
+                              child:
+                                  Text(realtimeStt ? model : 'Whisper $model'),
+                            ),
+                          )
+                          .toList(growable: false),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: InputDecorator(
+                  decoration: const InputDecoration(
+                    labelText: 'STT device',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: _contextSttDevice,
+                      isExpanded: true,
+                      onChanged: realtimeStt || _savingContext
+                          ? null
+                          : (device) {
+                              if (device != null) {
+                                _setSttConfig(device: device);
+                              }
+                            },
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'cpu',
+                          child: Text('CPU'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'cuda',
+                          child: Text('GPU'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          InputDecorator(
+            decoration: const InputDecoration(
+              labelText: 'STT compute',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: _contextSttComputeType,
+                isExpanded: true,
+                onChanged: realtimeStt || _savingContext
+                    ? null
+                    : (computeType) {
+                        if (computeType != null) {
+                          _setSttConfig(computeType: computeType);
+                        }
+                      },
+                items: const [
+                  DropdownMenuItem(
+                    value: 'int8',
+                    child: Text('int8'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'int8_float32',
+                    child: Text('int8_float32'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'float32',
+                    child: Text('float32'),
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -534,48 +815,9 @@ class _SettingsPageState extends State<SettingsPage> {
             spacing: 8,
             runSpacing: 8,
             children: [
-              FilledButton.tonal(
-                onPressed: _savingContext ? null : _useWslContextDefaults,
-                child: const Text('Use WSL defaults'),
-              ),
-              FilledButton.tonal(
-                onPressed: _savingContext ? null : _useUsbContextDefaults,
-                child: const Text('Use USB defaults'),
-              ),
               FilledButton(
                 onPressed: _savingContext ? null : () => _saveContextSettings(),
                 child: Text(_savingContext ? 'Saving...' : 'Save Context'),
-              ),
-              FilledButton.tonal(
-                onPressed: () async {
-                  await _persistContextFormForAction();
-                  final ok = await ContextScoutService.get.testConnection();
-                  if (!mounted) return;
-                  setState(() {
-                    _contextStatus = ok ? 'Connection OK' : 'Connection failed';
-                  });
-                },
-                child: const Text('Test connection'),
-              ),
-              FilledButton.tonal(
-                onPressed: () async {
-                  await _persistContextFormForAction();
-                  await ContextScoutService.get.sendTestTranscript(
-                    _contextDebugTranscriptController.text,
-                  );
-                },
-                child: const Text('Send test transcript'),
-              ),
-              FilledButton.tonal(
-                onPressed: () async {
-                  final ack =
-                      await ContextScoutService.get.sendTestGlassesPush();
-                  if (!mounted) return;
-                  setState(() {
-                    _contextStatus = 'Test glasses push: ${ack.status}';
-                  });
-                },
-                child: const Text('Test glasses push'),
               ),
               TextButton(
                 onPressed: () {
@@ -932,7 +1174,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _contextAuthTokenController.dispose();
     _contextDeviceIdController.dispose();
     _contextMinimumUrgencyController.dispose();
-    _contextDebugTranscriptController.dispose();
     super.dispose();
   }
 }

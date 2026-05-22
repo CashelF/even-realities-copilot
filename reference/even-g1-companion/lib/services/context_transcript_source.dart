@@ -85,7 +85,7 @@ class GlassesMicTranscriptSource implements TranscriptSource {
   GlassesMicTranscriptSource({
     required this.deviceId,
     ContextAudioUploadService? audioUploadService,
-    this.captureDuration = const Duration(seconds: 6),
+    this.captureDuration = const Duration(seconds: 2),
     this.retryDelay = const Duration(seconds: 3),
     this.pausedDelay = const Duration(milliseconds: 750),
     this.shouldPause,
@@ -98,6 +98,12 @@ class GlassesMicTranscriptSource implements TranscriptSource {
   static const _speechMinFrames = 6;
   static const _phoneMicAudioSource = 'phone_mic_fallback';
   static const _captureGlassesDebugAudio = false;
+  static const _phoneMicEndpointPollDelay = Duration(milliseconds: 100);
+  static const _phoneMicMinDurationMs = 500;
+  static const _phoneMicNoSpeechTimeoutMs = 900;
+  static const _phoneMicSilenceAfterSpeechMs = 350;
+  static const _phoneMicSpeechThresholdDbfs = -45.0;
+  static const _phoneMicMinSpeechFrames = 4;
 
   String deviceId;
   final ContextAudioUploadService _audioUploadService;
@@ -209,6 +215,15 @@ class GlassesMicTranscriptSource implements TranscriptSource {
       final phoneStartRaw =
           await BleManager.invokeMethod<Map<dynamic, dynamic>>(
         'startPhoneMicCapture',
+        {
+          'endpointing': true,
+          'minDurationMs': _phoneMicMinDurationMs,
+          'maxDurationMs': captureDuration.inMilliseconds,
+          'noSpeechTimeoutMs': _phoneMicNoSpeechTimeoutMs,
+          'silenceAfterSpeechMs': _phoneMicSilenceAfterSpeechMs,
+          'speechThresholdDbfs': _phoneMicSpeechThresholdDbfs,
+          'minSpeechFrames': _phoneMicMinSpeechFrames,
+        },
       );
       final phoneMicStarted = phoneStartRaw?['success'] == true;
       if (phoneMicStarted) {
@@ -248,7 +263,11 @@ class GlassesMicTranscriptSource implements TranscriptSource {
         return null;
       }
 
-      await _sleep(captureDuration);
+      if (phoneMicStarted) {
+        await _waitForPhoneMicEndpoint(captureDuration, captureGeneration);
+      } else {
+        await _sleep(captureDuration);
+      }
       if (!_running || captureGeneration != _captureCancelGeneration) {
         needsCancel = false;
         needsPhoneCancel = false;
@@ -289,6 +308,15 @@ class GlassesMicTranscriptSource implements TranscriptSource {
 
       final filePath = (raw?['localPath'] as String?) ?? '';
       final phoneFilePath = (phoneRaw?['localPath'] as String?) ?? '';
+      final phoneHadSpeech = phoneRaw?['hasSpeech'] == true;
+      final phoneEndpointReason = phoneRaw?['endpointReason'] as String?;
+      if (phoneFilePath.isNotEmpty &&
+          filePath.isEmpty &&
+          !phoneHadSpeech &&
+          phoneEndpointReason == 'no_speech') {
+        unawaited(_deleteFile(phoneFilePath));
+        return null;
+      }
       final uploadFilePath =
           phoneFilePath.isNotEmpty ? phoneFilePath : filePath;
       if (uploadFilePath.isEmpty) {
@@ -316,6 +344,18 @@ class GlassesMicTranscriptSource implements TranscriptSource {
             'phone_mic_pcm_bytes': phoneRaw?['pcmBytes'],
           if (phoneRaw?['durationMs'] != null)
             'phone_mic_capture_duration_ms': phoneRaw?['durationMs'],
+          if (phoneRaw?['endpointReason'] != null)
+            'phone_mic_endpoint_reason': phoneRaw?['endpointReason'],
+          if (phoneRaw?['hasSpeech'] != null)
+            'phone_mic_has_speech': phoneRaw?['hasSpeech'],
+          if (phoneRaw?['speechFrames'] != null)
+            'phone_mic_speech_frames': phoneRaw?['speechFrames'],
+          if (phoneRaw?['totalFrames'] != null)
+            'phone_mic_total_frames': phoneRaw?['totalFrames'],
+          if (phoneRaw?['lastRmsDbfs'] != null)
+            'phone_mic_last_rms_dbfs': phoneRaw?['lastRmsDbfs'],
+          if (phoneRaw?['peakDbfs'] != null)
+            'phone_mic_peak_dbfs': phoneRaw?['peakDbfs'],
           if (raw?['lc3Bytes'] != null) 'native_lc3_bytes': raw?['lc3Bytes'],
           if (raw?['pcmBytes'] != null) 'native_pcm_bytes': raw?['pcmBytes'],
           if (raw?['durationMs'] != null)
@@ -358,19 +398,13 @@ class GlassesMicTranscriptSource implements TranscriptSource {
         try {
           final stats = await _analyzeWavForSpeech(capture.filePath);
           final audioSource = capture.metadata['audio_source'] as String?;
-          final bypassLocalVad = audioSource == _phoneMicAudioSource;
-          if (!stats.hasSpeech && !bypassLocalVad) {
+          final phoneEndpointVadPassed = audioSource == _phoneMicAudioSource;
+          if (!stats.hasSpeech) {
             AppLog.info(
               '${DateTime.now()} dropped silent context audio chunk rms=${stats.rmsDbfs.toStringAsFixed(1)}dB speechFrames=${stats.speechFrames}/${stats.totalFrames}',
               tag: 'ContextScout',
             );
             continue;
-          }
-          if (!stats.hasSpeech && bypassLocalVad) {
-            AppLog.info(
-              '${DateTime.now()} uploading quiet phone mic chunk rms=${stats.rmsDbfs.toStringAsFixed(1)}dB speechFrames=${stats.speechFrames}/${stats.totalFrames}',
-              tag: 'ContextScout',
-            );
           }
           final uploadSeq = ++_seq;
           final upload = _EncodedAudio.wavFallback(capture.filePath);
@@ -394,7 +428,8 @@ class GlassesMicTranscriptSource implements TranscriptSource {
                 'vad_rms_dbfs': stats.rmsDbfs,
                 'vad_peak_dbfs': stats.peakDbfs,
                 'vad_speech_frame_ratio': stats.speechFrameRatio,
-                'local_vad_bypassed': bypassLocalVad,
+                'local_vad_bypassed': false,
+                'phone_endpoint_vad_passed': phoneEndpointVadPassed,
               },
               debugLc3FilePath: capture.debugLc3FilePath,
               debugLc3FileName: capture.debugLc3FileName,
@@ -519,6 +554,33 @@ class GlassesMicTranscriptSource implements TranscriptSource {
       return;
     }
     await Future<void>.delayed(duration);
+  }
+
+  Future<void> _waitForPhoneMicEndpoint(
+    Duration maxDuration,
+    int captureGeneration,
+  ) async {
+    final deadline = DateTime.now().toUtc().add(maxDuration);
+    while (_running &&
+        captureGeneration == _captureCancelGeneration &&
+        DateTime.now().toUtc().isBefore(deadline)) {
+      try {
+        final state = await BleManager.invokeMethod<Map<dynamic, dynamic>>(
+          'getPhoneMicCaptureState',
+        );
+        if (state?['endpointReached'] == true) {
+          return;
+        }
+      } catch (e) {
+        AppLog.error(
+          '${DateTime.now()} phone mic endpoint poll failed -> $e',
+          tag: 'ContextScout',
+        );
+        await _sleep(maxDuration);
+        return;
+      }
+      await _sleep(_phoneMicEndpointPollDelay);
+    }
   }
 
   Future<void> _cancelCapture() async {

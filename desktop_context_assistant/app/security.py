@@ -65,4 +65,3 @@ def is_allowed_client(host: str | None, settings: Settings) -> bool:
     except ValueError:
         return False
     return ip in network
-

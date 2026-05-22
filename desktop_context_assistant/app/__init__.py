@@ -1,2 +1,1 @@
 """Desktop context assistant backend."""
-

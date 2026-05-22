@@ -44,10 +44,17 @@ fi
 : "${CONTEXT_ASSISTANT_HOST:=0.0.0.0}"
 : "${CONTEXT_ASSISTANT_PORT:=8765}"
 : "${CONTEXT_ASSISTANT_AUTH_TOKEN:=change-me}"
+: "${DEEP_PROVIDER:=local}"
 : "${DEEP_HOST:=127.0.0.1}"
 : "${DEEP_PORT:=8081}"
 : "${DEEP_BASE_URL:=http://${DEEP_HOST}:${DEEP_PORT}/v1}"
-: "${START_DEEP_MODEL:=true}"
+if [[ -z "${START_DEEP_MODEL+x}" ]]; then
+  if [[ "$DEEP_PROVIDER" == "deepseek" ]]; then
+    START_DEEP_MODEL=false
+  else
+    START_DEEP_MODEL=true
+  fi
+fi
 : "${STT_ENABLED:=true}"
 
 if [[ -z "${LLAMA_SERVER:-}" ]]; then
@@ -180,7 +187,7 @@ Phone backend URL over Tailscale:
   or http://<desktop-tailscale-ip>:${CONTEXT_ASSISTANT_PORT}
 
 Bearer token:
-  ${CONTEXT_ASSISTANT_AUTH_TOKEN}
+  configured from desktop_context_assistant/.env
 
 Press Ctrl-C to stop processes started by this script.
 EOF

@@ -220,15 +220,13 @@ class BleManager private constructor() {
     fun connectToGlass(deviceChannel: String, result: MethodChannel.Result) {
         Log.i(LOG_TAG, "connectToGlass: deviceChannel = $deviceChannel")
         val leftPairChannel = "_$deviceChannel" + "_L_"
-        var leftDevice = connectedDevice?.leftDevice
-        if (leftDevice?.name?.contains(leftPairChannel) != true) {
-            leftDevice = bleDevices.firstOrNull { it.name.contains(leftPairChannel) }
-        }
+        val leftDevice = connectedDevice?.leftDevice
+            ?.takeIf { it.name.contains(leftPairChannel) }
+            ?: findKnownDevice(leftPairChannel)
         val rightPairChannel = "_$deviceChannel" + "_R_"
-        var rightDevice = connectedDevice?.rightDevice
-        if (rightDevice?.name?.contains(rightPairChannel) != true) {
-            rightDevice = bleDevices.firstOrNull { it.name.contains(rightPairChannel) }
-        }
+        val rightDevice = connectedDevice?.rightDevice
+            ?.takeIf { it.name.contains(rightPairChannel) }
+            ?: findKnownDevice(rightPairChannel)
         if (leftDevice == null || rightDevice == null) {
             result.error("PeripheralNotFound", "One or both peripherals are not found", null)
             return
@@ -244,6 +242,23 @@ class BleManager private constructor() {
             bluetoothAdapter.getRemoteDevice(rightDevice.address).connectGatt(it, false, bleGattCallBack())
         }
         result.success("Connecting to G1_$deviceChannel ...")
+    }
+
+    private fun findKnownDevice(namePattern: String): BleDevice? {
+        bleDevices.firstOrNull { it.name.contains(namePattern) }?.let {
+            return it
+        }
+        val bondedDevice = bluetoothAdapter.bondedDevices.firstOrNull { device ->
+            device.name?.contains(namePattern) == true
+        } ?: return null
+        val name = bondedDevice.name ?: return null
+        val channelNum = name.split("_").getOrNull(1) ?: return null
+        Log.i(LOG_TAG, "Using bonded device for reconnect: $name (${bondedDevice.address})")
+        return BleDevice.createByDevice(name, bondedDevice.address, channelNum).also { device ->
+            if (bleDevices.none { it.address == device.address }) {
+                bleDevices.add(device)
+            }
+        }
     }
 
     /**

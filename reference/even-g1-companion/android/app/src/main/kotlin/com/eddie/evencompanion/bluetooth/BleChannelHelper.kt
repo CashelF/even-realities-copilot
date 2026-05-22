@@ -126,6 +126,7 @@ class BleMethodChannel(
             "stopGlassesCaptureToTemp" -> stopGlassesCaptureToTemp(call, result)
             "cancelGlassesCapture" -> cancelGlassesCapture(call, result)
             "startPhoneMicCapture" -> startPhoneMicCapture(call, result)
+            "getPhoneMicCaptureState" -> getPhoneMicCaptureState(call, result)
             "stopPhoneMicCaptureToTemp" -> stopPhoneMicCaptureToTemp(call, result)
             "cancelPhoneMicCapture" -> cancelPhoneMicCapture(call, result)
             "compressWavToM4a" -> compressWavToM4a(call, result)
@@ -230,7 +231,11 @@ class BleMethodChannel(
     }
 
     fun startPhoneMicCapture(call: MethodCall, result: MethodChannel.Result) {
-        result.success(PhoneMicRecorder.start())
+        result.success(PhoneMicRecorder.start(call.arguments as? Map<*, *>))
+    }
+
+    fun getPhoneMicCaptureState(call: MethodCall, result: MethodChannel.Result) {
+        result.success(PhoneMicRecorder.state())
     }
 
     fun stopPhoneMicCaptureToTemp(call: MethodCall, result: MethodChannel.Result) {

@@ -222,7 +222,8 @@ class BleManager {
         final noteUid = args?['noteUid'] as Uint8List?;
         final audio = args?['audio'] as Uint8List?;
         if (noteUid != null && audio != null) {
-          unawaited(QuickNoteCaptureService.get.handleAudioReady(noteUid, audio));
+          unawaited(
+              QuickNoteCaptureService.get.handleAudioReady(noteUid, audio));
         } else {
           AppLog.error(
             'quickNoteAudioReady: missing noteUid or audio in arguments',
@@ -765,7 +766,8 @@ class BleManager {
   /// while our app was closed.
   ///
   /// [skipIndex] is the note already being fetched by the primary diff path.
-  Future<void> _syncUnknownNotes(Uint8List cmd21, {required int skipIndex}) async {
+  Future<void> _syncUnknownNotes(Uint8List cmd21,
+      {required int skipIndex}) async {
     if (cmd21.length < 42) return;
     final noteCount = cmd21.length >= 6 ? cmd21[5] : 0;
     if (noteCount < 1) return;
@@ -848,9 +850,8 @@ class BleManager {
   /// Persists the current `0x21` payload to SharedPreferences.
   Future<void> _persistCmd21Payload(Uint8List payload) async {
     try {
-      final hex = payload
-          .map((b) => b.toRadixString(16).padLeft(2, '0'))
-          .join();
+      final hex =
+          payload.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_cmd21PayloadPrefKey, hex);
     } catch (e) {
@@ -942,6 +943,15 @@ class BleManager {
     }
 
     String? channelNumber = _lastConnectedChannelNumber;
+    if (channelNumber == null || channelNumber.isEmpty) {
+      await AppSettingsStore.get.init();
+      final persisted = AppSettingsStore.get.lastChannelNumber.trim();
+      if (persisted.isNotEmpty &&
+          AppSettingsStore.get.lastWearState != 'inCradle') {
+        channelNumber = persisted;
+        _lastConnectedChannelNumber = persisted;
+      }
+    }
     if (channelNumber == null || channelNumber.isEmpty) {
       for (final entry in pairedGlasses) {
         final candidate = (entry['channelNumber'] ?? '').trim();
